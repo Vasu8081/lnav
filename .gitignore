@@ -158,3 +158,4 @@ src/yajl/
 src/yajlpp/
 test/libtestdummy.a
 tools/bin2c
+src/internals/sql-ref.rst
