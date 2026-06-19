@@ -300,6 +300,9 @@ public:
 
     virtual bool format_changed() { return false; }
 
+    virtual bool needs_vtab_schema_refresh() const { return false; }
+    virtual void mark_vtab_schema_refreshed() {}
+
     bool operator<(const log_format& rhs) const
     {
         return this->get_name() < rhs.get_name();

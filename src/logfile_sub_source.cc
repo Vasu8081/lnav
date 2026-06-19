@@ -57,6 +57,7 @@
 #include "lnav_util.hh"
 #include "log_accel.hh"
 #include "logfile_sub_source.cfg.hh"
+#include "log_vtab_impl.hh"
 #include "logline_window.hh"
 #include "md2attr_line.hh"
 #include "ptimec.hh"
@@ -1080,6 +1081,27 @@ logfile_sub_source::rebuild_index(std::optional<ui_clock::time_point> deadline)
 
             if (!this->tss_view->is_paused() && time_left) {
                 auto log_rebuild_res = lf->rebuild_index(deadline);
+
+                // Re-register vtab if the format discovered new keys
+                {
+                    auto* fmt = lf->get_format_ptr();
+                    if (fmt != nullptr && fmt->needs_vtab_schema_refresh()) {
+                        auto* vtab_manager
+                            = injector::get<log_vtab_manager*>();
+                        if (vtab_manager != nullptr) {
+                            auto vt = fmt->get_vtab_impl();
+                            if (vt != nullptr) {
+                                vt->invalidate_table_statement();
+                                vtab_manager->unregister_vtab(
+                                    vt->get_name().to_string_fragment());
+                                auto err = vtab_manager->register_vtab(vt);
+                                if (err.empty()) {
+                                    fmt->mark_vtab_schema_refreshed();
+                                }
+                            }
+                        }
+                    }
+                }
 
                 if (ld.ld_lines_indexed < lf->size()
                     && log_rebuild_res

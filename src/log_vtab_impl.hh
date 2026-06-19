@@ -320,6 +320,8 @@ public:
 
     const std::string& get_table_statement();
 
+    void invalidate_table_statement() { this->vi_table_statement.clear(); }
+
     virtual bool is_valid(log_cursor& lc, logfile_sub_source& lss);
 
     virtual void filter(log_cursor& lc, logfile_sub_source& lss) {}

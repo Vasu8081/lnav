@@ -109,3 +109,38 @@ prefix/
 CMakeLists.txt.user
 CMakeUserPresets.json
 vcpkg_installed/
+
+# CMake build-generated static libraries
+**/*.a
+
+# CMake build markers
+**/.dirstamp
+
+# Build tool binary
+tools/bin2c
+
+# bin2c-generated embedded resource files (cmake build)
+src/*-json.cc
+src/*-json.h
+src/builtin-scripts.cc
+src/builtin-scripts.h
+src/builtin-sh-scripts.cc
+src/builtin-sh-scripts.h
+src/default-config.cc
+src/default-config.h
+src/default-formats.cc
+src/default-formats.h
+src/help-md.cc
+src/help-md.h
+src/help.md
+src/init-sql.cc
+src/init-sql.h
+src/prql-modules.cc
+src/prql-modules.h
+src/static-files.cc
+src/static-files.h
+src/tailer/tailerbin.cc
+src/tailer/tailerbin.h
+src/terminfo-files.cc
+src/terminfo-files.h
+test/libtestdummy.a

@@ -2289,9 +2289,407 @@ public:
     }
 };
 
+// ===== Curious Bytes Log Format =====
+// Line structure:
+//   [YYYY-MM-DD HH:MM:SS] [LEVEL] [t:TID] [FILE:LINE FUNC] message key[value]...
+//
+// Static SQL columns: thread_id, source_file, source_line, function_name
+// Dynamic SQL columns: every distinct key found in key[value] pairs across all lines
+
+static constexpr size_t CB_STATIC_COL_COUNT = 4;
+
+struct cb_schema_state {
+    std::map<intern_string_t, size_t> key_to_column;
+    std::vector<value_kind_t>         column_types;
+    size_t   next_column_index{0};
+    uint32_t schema_version{0};
+    // starts at max so the first real version always triggers a vtab refresh
+    uint32_t registered_version{std::numeric_limits<uint32_t>::max()};
+    mutable std::shared_ptr<log_vtab_impl> vtab_impl;
+};
+
+struct cb_prefix_result {
+    bool    valid{false};
+    int     ts_begin{0},   ts_end{0};
+    int     level_begin{0}, level_end{0};
+    int64_t thread_id{0};
+    int     file_begin{0}, file_end{0};
+    int64_t src_line{0};
+    int     func_begin{0}, func_end{0};
+    int     body_start{0};
+};
+
+static cb_prefix_result
+parse_cb_prefix(const char* p, int len)
+{
+    cb_prefix_result r;
+    int pos = 0;
+
+#define CB_EXPECT(ch)                       \
+    if (pos >= len || p[pos] != (ch))       \
+        return r;                           \
+    pos++
+
+#define CB_SCAN_TO(ch, bv, ev)              \
+    (bv) = pos;                             \
+    while (pos < len && p[pos] != (ch))     \
+        pos++;                              \
+    if (pos >= len) return r;              \
+    (ev) = pos
+
+    CB_EXPECT('[');
+    CB_SCAN_TO(']', r.ts_begin, r.ts_end);
+    CB_EXPECT(']');
+
+    CB_EXPECT(' ');
+    CB_EXPECT('[');
+    CB_SCAN_TO(']', r.level_begin, r.level_end);
+    CB_EXPECT(']');
+
+    CB_EXPECT(' ');
+    CB_EXPECT('[');
+    CB_EXPECT('t');
+    CB_EXPECT(':');
+    if (pos >= len || !isdigit(static_cast<unsigned char>(p[pos])))
+        return r;
+    while (pos < len && isdigit(static_cast<unsigned char>(p[pos]))) {
+        r.thread_id = r.thread_id * 10 + (p[pos] - '0');
+        pos++;
+    }
+    CB_EXPECT(']');
+
+    CB_EXPECT(' ');
+    CB_EXPECT('[');
+    CB_SCAN_TO(':', r.file_begin, r.file_end);
+    CB_EXPECT(':');
+    if (pos >= len || !isdigit(static_cast<unsigned char>(p[pos])))
+        return r;
+    while (pos < len && isdigit(static_cast<unsigned char>(p[pos]))) {
+        r.src_line = r.src_line * 10 + (p[pos] - '0');
+        pos++;
+    }
+    CB_EXPECT(' ');
+    CB_SCAN_TO(']', r.func_begin, r.func_end);
+    CB_EXPECT(']');
+
+    if (pos < len && p[pos] == ' ')
+        pos++;
+    r.body_start = pos;
+    r.valid = true;
+    return r;
+
+#undef CB_EXPECT
+#undef CB_SCAN_TO
+}
+
+static value_kind_t
+cb_infer_kind(const char* p, int begin, int end)
+{
+    int i = begin;
+    bool has_dot = false;
+    if (i < end && p[i] == '-')
+        i++;
+    if (i >= end)
+        return value_kind_t::VALUE_TEXT;
+    for (; i < end; i++) {
+        if (isdigit(static_cast<unsigned char>(p[i])))
+            continue;
+        if (p[i] == '.' && !has_dot) {
+            has_dot = true;
+            continue;
+        }
+        return value_kind_t::VALUE_TEXT;
+    }
+    return has_dot ? value_kind_t::VALUE_FLOAT : value_kind_t::VALUE_INTEGER;
+}
+
+// Calls callback(key_start, key_end, val_start, val_end) for each key[value]
+// found in the body. Keys are [a-zA-Z_][a-zA-Z0-9_]* with no space before '['.
+// Values are anything between '[' and ']' (no nested brackets).
+template<typename F>
+static void
+cb_scan_body_pairs(const char* p, int body_start, int len, F callback)
+{
+    int pos = body_start;
+    while (pos < len) {
+        if (!isalpha(static_cast<unsigned char>(p[pos])) && p[pos] != '_') {
+            pos++;
+            continue;
+        }
+        int key_start = pos;
+        while (pos < len
+               && (isalnum(static_cast<unsigned char>(p[pos])) || p[pos] == '_'))
+            pos++;
+        int key_end = pos;
+
+        if (pos >= len || p[pos] != '[')
+            continue;
+        pos++;
+
+        int val_start = pos;
+        while (pos < len && p[pos] != ']' && p[pos] != '[')
+            pos++;
+        if (pos >= len || p[pos] != ']')
+            continue;
+        int val_end = pos;
+        pos++;
+
+        callback(key_start, key_end, val_start, val_end);
+    }
+}
+
+class cb_log_format : public log_format {
+public:
+    std::shared_ptr<cb_schema_state> lf_schema
+        = std::make_shared<cb_schema_state>();
+
+    class cb_log_table : public log_format_vtab_impl {
+    public:
+        explicit cb_log_table(std::shared_ptr<const log_format> fmt)
+            : log_format_vtab_impl(fmt)
+        {
+        }
+
+        void get_columns(std::vector<vtab_column>& cols) const override
+        {
+            cols.emplace_back("thread_id",     SQLITE_INTEGER);
+            cols.emplace_back("source_file",   SQLITE3_TEXT);
+            cols.emplace_back("source_line",   SQLITE_INTEGER);
+            cols.emplace_back("function_name", SQLITE3_TEXT);
+
+            const auto* fmt = dynamic_cast<const cb_log_format*>(
+                this->lfvi_format.get());
+            if (fmt == nullptr)
+                return;
+
+            const auto& schema = *fmt->lf_schema;
+            cols.resize(CB_STATIC_COL_COUNT + schema.next_column_index,
+                        vtab_column{});
+            for (const auto& [key, idx] : schema.key_to_column) {
+                auto [stype, subtype] = logline_value_to_sqlite_type(
+                    schema.column_types[idx]);
+                auto& col = cols[CB_STATIC_COL_COUNT + idx];
+                col = vtab_column{"kv_" + key.to_string(), stype};
+                col.vc_subtype = subtype;
+            }
+        }
+    };
+
+    const intern_string_t get_name() const override
+    {
+        static const intern_string_t NAME = intern_string::lookup("cb_log");
+        return NAME;
+    }
+
+    std::shared_ptr<log_vtab_impl> get_vtab_impl() const override
+    {
+        if (!this->lf_schema->vtab_impl) {
+            this->lf_schema->vtab_impl
+                = std::make_shared<cb_log_table>(this->shared_from_this());
+        }
+        return this->lf_schema->vtab_impl;
+    }
+
+    bool needs_vtab_schema_refresh() const override
+    {
+        return lf_schema->schema_version != lf_schema->registered_version;
+    }
+
+    void mark_vtab_schema_refreshed() override
+    {
+        lf_schema->registered_version = lf_schema->schema_version;
+    }
+
+    scan_result_t scan(logfile& lf,
+                       std::vector<logline>& dst,
+                       const line_info& li,
+                       shared_buffer_ref& sbr,
+                       scan_batch_context& sbc) override
+    {
+        if (dst.empty()) {
+            auto file_options = lf.get_file_options();
+            if (file_options) {
+                this->lf_date_time.dts_default_zone
+                    = file_options->second.fo_default_zone.pp_value;
+            } else {
+                this->lf_date_time.dts_default_zone = nullptr;
+            }
+        }
+
+        auto line = sbr.to_string_fragment();
+        const char* p = line.sf_string + line.sf_begin;
+        int len = line.length();
+
+        auto pr = parse_cb_prefix(p, len);
+        if (!pr.valid)
+            return scan_no_match{"not a cb_log line"};
+
+        exttm tm;
+        timeval tv{0, 0};
+        if (!this->lf_date_time.scan(
+                p + pr.ts_begin, pr.ts_end - pr.ts_begin, nullptr, &tm, tv))
+        {
+            return scan_no_match{"cb_log timestamp parse failed"};
+        }
+        this->lf_timestamp_flags = tm.et_flags;
+
+        log_level_t level = string2level(
+            p + pr.level_begin, pr.level_end - pr.level_begin);
+
+        // Discover key[value] pairs for schema
+        cb_scan_body_pairs(p, pr.body_start, len,
+            [this, p](int ks, int ke, int vs, int ve) {
+                auto key_name = intern_string::lookup(
+                    string_fragment{p, ks, ke});
+                if (this->lf_schema->key_to_column.find(key_name)
+                    == this->lf_schema->key_to_column.end())
+                {
+                    size_t col_idx = this->lf_schema->next_column_index++;
+                    this->lf_schema->key_to_column[key_name] = col_idx;
+                    this->lf_schema->column_types.push_back(
+                        cb_infer_kind(p, vs, ve));
+                    this->lf_schema->schema_version++;
+                }
+            });
+
+        dst.emplace_back(li.li_file_range.fr_offset, to_us(tv), level);
+        return scan_match{1000};
+    }
+
+    void annotate(logfile* lf,
+                  uint64_t line_number,
+                  string_attrs_t& sa,
+                  logline_value_vector& values) const override
+    {
+        static const intern_string_t K_TID
+            = intern_string::lookup("thread_id");
+        static const intern_string_t K_FILE
+            = intern_string::lookup("source_file");
+        static const intern_string_t K_SRCLINE
+            = intern_string::lookup("source_line");
+        static const intern_string_t K_FUNC
+            = intern_string::lookup("function_name");
+
+        auto& sbr = values.lvv_sbr;
+        auto line = sbr.to_string_fragment();
+        const char* p = line.sf_string + line.sf_begin;
+        int len = line.length();
+
+        auto pr = parse_cb_prefix(p, len);
+        if (!pr.valid) {
+            log_format::annotate(lf, line_number, sa, values);
+            return;
+        }
+
+        // [timestamp] — include the surrounding brackets
+        sa.emplace_back(line_range{pr.ts_begin - 1, pr.ts_end + 1},
+                        L_TIMESTAMP.value());
+        // level text only (no brackets)
+        sa.emplace_back(line_range{pr.level_begin, pr.level_end},
+                        L_LEVEL.value());
+        // body covers everything from body_start to end of line
+        sa.emplace_back(line_range{pr.body_start, len}, SA_BODY.value());
+
+        // Static columns
+        {
+            logline_value_meta m{K_TID,
+                                 value_kind_t::VALUE_INTEGER,
+                                 logline_value_meta::table_column{0},
+                                 (log_format*) this};
+            values.lvv_values.emplace_back(m, pr.thread_id);
+        }
+        {
+            logline_value_meta m{K_FILE,
+                                 value_kind_t::VALUE_TEXT,
+                                 logline_value_meta::table_column{1},
+                                 (log_format*) this};
+            values.lvv_values.emplace_back(
+                m, string_fragment{p, pr.file_begin, pr.file_end});
+            values.lvv_values.back().lv_origin
+                = line_range{pr.file_begin, pr.file_end};
+        }
+        {
+            logline_value_meta m{K_SRCLINE,
+                                 value_kind_t::VALUE_INTEGER,
+                                 logline_value_meta::table_column{2},
+                                 (log_format*) this};
+            values.lvv_values.emplace_back(m, pr.src_line);
+        }
+        {
+            logline_value_meta m{K_FUNC,
+                                 value_kind_t::VALUE_TEXT,
+                                 logline_value_meta::table_column{3},
+                                 (log_format*) this};
+            values.lvv_values.emplace_back(
+                m, string_fragment{p, pr.func_begin, pr.func_end});
+            values.lvv_values.back().lv_origin
+                = line_range{pr.func_begin, pr.func_end};
+        }
+
+        // Dynamic key[value] columns
+        cb_scan_body_pairs(
+            p, pr.body_start, len,
+            [this, p, &sa, &values](int ks, int ke, int vs, int ve) {
+                sa.emplace_back(line_range{ks, ke},
+                                VC_ROLE.value(role_t::VCR_OBJECT_KEY));
+
+                auto key_name = intern_string::lookup(
+                    string_fragment{p, ks, ke});
+                auto col_iter
+                    = this->lf_schema->key_to_column.find(key_name);
+                if (col_iter == this->lf_schema->key_to_column.end())
+                    return;
+
+                size_t col_idx = CB_STATIC_COL_COUNT + col_iter->second;
+                value_kind_t kind
+                    = this->lf_schema->column_types[col_iter->second];
+                logline_value_meta m{key_name,
+                                     kind,
+                                     logline_value_meta::table_column{col_idx},
+                                     (log_format*) this};
+
+                switch (kind) {
+                    case value_kind_t::VALUE_INTEGER: {
+                        char buf[32];
+                        int n = std::min(ve - vs, (int) sizeof(buf) - 1);
+                        memcpy(buf, p + vs, n);
+                        buf[n] = '\0';
+                        values.lvv_values.emplace_back(
+                            m, (int64_t) strtoll(buf, nullptr, 10));
+                        break;
+                    }
+                    case value_kind_t::VALUE_FLOAT: {
+                        char buf[64];
+                        int n = std::min(ve - vs, (int) sizeof(buf) - 1);
+                        memcpy(buf, p + vs, n);
+                        buf[n] = '\0';
+                        values.lvv_values.emplace_back(
+                            m, strtod(buf, nullptr));
+                        break;
+                    }
+                    default:
+                        values.lvv_values.emplace_back(
+                            m, string_fragment{p, vs, ve});
+                        break;
+                }
+                values.lvv_values.back().lv_origin = line_range{vs, ve};
+            });
+
+        log_format::annotate(lf, line_number, sa, values);
+    }
+
+    std::shared_ptr<log_format> specialized(int fmt_lock) override
+    {
+        auto retval = std::make_shared<cb_log_format>(*this);
+        retval->lf_specialized = true;
+        return retval;
+    }
+};
+
 static auto format_binder = injector::bind_multiple<log_format>()
                                 .add<logfmt_format>()
                                 .add<bro_log_format>()
                                 .add<w3c_log_format>()
                                 .add<generic_log_format>()
-                                .add<piper_log_format>();
+                                .add<piper_log_format>()
+                                .add<cb_log_format>();
