@@ -571,6 +571,34 @@ field_overlay_source::build_field_lines(const listview_curses& lv,
         }
     }
 
+    // Show body data_parser pairs immediately after format-defined fields so
+    // they appear together under "Known message fields".
+    if (this->fos_log_helper.ldh_parser
+        && !this->fos_log_helper.ldh_parser->dp_pairs.empty())
+    {
+        this->fos_lines.emplace_back(
+            attr_line_t(" ").append("Parsed body fields:"_h2));
+        auto pair_iter = this->fos_log_helper.ldh_parser->dp_pairs.begin();
+        for (size_t lpc = 0;
+             lpc < this->fos_log_helper.ldh_parser->dp_pairs.size();
+             lpc++, ++pair_iter)
+        {
+            auto name = this->fos_log_helper.ldh_namer->cn_names[lpc];
+            auto val = this->fos_log_helper.ldh_parser->get_element_string(
+                pair_iter->e_sub_elements->back());
+            attr_line_t al(fmt::format(FMT_STRING("   {} = {}"), name, val));
+            al.with_attr(string_attr(
+                line_range(3, 3 + name.length()),
+                VC_STYLE.value(vc.attrs_for_ident(name.to_string()))));
+            this->fos_row_to_field_meta.emplace(
+                this->fos_lines.size(), row_info{std::nullopt, val});
+            this->fos_lines.emplace_back(al);
+            this->add_key_line_attrs(
+                this->fos_unknown_key_size,
+                lpc == (this->fos_log_helper.ldh_parser->dp_pairs.size() - 1));
+        }
+    }
+
     if (!this->fos_log_helper.ldh_extra_json.empty()
         || !this->fos_log_helper.ldh_json_pairs.empty())
     {
@@ -710,46 +738,6 @@ field_overlay_source::build_field_lines(const listview_curses& lv,
                                                     });
                 this->fos_lines.emplace_back(pretty_lines[lpc]);
             }
-        }
-    } else if (!this->fos_log_helper.ldh_parser
-               || this->fos_log_helper.ldh_parser->dp_pairs.empty())
-    {
-        this->fos_lines.emplace_back(
-            attr_line_t(" ").append("No discovered message fields"_comment));
-    } else {
-        this->fos_lines.emplace_back(
-            " Discovered fields for logline table from message "
-            "format: ");
-        this->fos_lines.back().with_attr(
-            string_attr(line_range(23, 23 + 7),
-                        VC_STYLE.value(vc.attrs_for_ident("logline"))));
-        auto& al = this->fos_lines.back();
-        auto& disc_str = al.get_string();
-
-        al.with_attr(string_attr(line_range(disc_str.length(), -1),
-                                 VC_STYLE.value(text_attrs::with_bold())));
-        disc_str.append(this->fos_log_helper.ldh_msg_format);
-
-        auto iter = this->fos_log_helper.ldh_parser->dp_pairs.begin();
-        for (size_t lpc = 0;
-             lpc < this->fos_log_helper.ldh_parser->dp_pairs.size();
-             lpc++, ++iter)
-        {
-            auto name = this->fos_log_helper.ldh_namer->cn_names[lpc];
-            auto val = this->fos_log_helper.ldh_parser->get_element_string(
-                iter->e_sub_elements->back());
-            attr_line_t al(fmt::format(FMT_STRING("   {} = {}"), name, val));
-
-            al.with_attr(string_attr(
-                line_range(3, 3 + name.length()),
-                VC_STYLE.value(vc.attrs_for_ident(name.to_string()))));
-
-            this->fos_row_to_field_meta.emplace(this->fos_lines.size(),
-                                                row_info{std::nullopt, val});
-            this->fos_lines.emplace_back(al);
-            this->add_key_line_attrs(
-                this->fos_unknown_key_size,
-                lpc == (this->fos_log_helper.ldh_parser->dp_pairs.size() - 1));
         }
     }
 
