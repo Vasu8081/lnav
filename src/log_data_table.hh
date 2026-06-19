@@ -34,6 +34,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "data_parser.hh"
@@ -76,6 +77,10 @@ private:
     std::shared_ptr<log_vtab_impl> ldt_format_impl;
     std::vector<vtab_column> ldt_cols;
     std::vector<logline_value_meta> ldt_value_metas;
+    // Union-schema support: raw body key → SQL column name (built at construction)
+    std::unordered_map<std::string, std::string> ldt_raw_key_to_colname;
+    // Per-row: SQL column name → index in ldt_pairs (rebuilt each next() call)
+    std::unordered_map<std::string, size_t> ldt_col_to_pair_idx;
 };
 
 #endif
