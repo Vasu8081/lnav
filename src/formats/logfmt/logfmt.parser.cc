@@ -181,6 +181,68 @@ logfmt::parser::step()
         return end_of_input{};
     }
 
+    // Check for key[value] format (e.g., user[400] reason[jwt_exception])
+    {
+        const static auto IS_OPEN_BRACKET = string_fragment::tag1{'['};
+        const static auto IS_CLOSE_BRACKET = string_fragment::tag1{']'};
+
+        auto [key_candidate, bracket_and_rest]
+            = remaining.split_when(IS_OPEN_BRACKET);
+        if (!key_candidate.empty()
+            && key_candidate.sf_end < remaining.sf_end) {
+            auto [plain_prefix, actual_key]
+                = key_candidate.rsplit_when(is_not_key);
+            if (!actual_key.empty()) {
+                auto [value_content, close_and_rest]
+                    = bracket_and_rest.split_when(IS_CLOSE_BRACKET);
+                if (value_content.sf_end < remaining.sf_end) {
+                    if (!plain_prefix.empty()) {
+                        this->p_next_input = actual_key;
+                        this->p_next_input.sf_end = remaining.sf_end;
+                        return plain_prefix;
+                    }
+                    this->p_next_input = close_and_rest;
+                    bare_value_predicate bvp;
+                    for (auto ch : value_content) {
+                        bvp(ch);
+                    }
+                    if (bvp.is_integer()) {
+                        int_value retval;
+                        auto int_scan_res = scn::scan_value<int64_t>(
+                            value_content.to_string_view());
+                        if (int_scan_res) {
+                            retval.iv_value = int_scan_res->value();
+                        }
+                        retval.iv_str_value = value_content;
+                        return std::make_pair(actual_key, retval);
+                    }
+                    if (bvp.is_float()) {
+                        float_value retval;
+                        auto float_scan_res = scn::scan_value<double>(
+                            value_content.to_string_view());
+                        if (float_scan_res) {
+                            retval.fv_value = float_scan_res->value();
+                        }
+                        retval.fv_str_value = value_content;
+                        return std::make_pair(actual_key, retval);
+                    }
+                    static constexpr auto TRUE_FRAG = "true"_frag;
+                    static constexpr auto FALSE_FRAG = "false"_frag;
+                    if (value_content.iequal(TRUE_FRAG)) {
+                        return std::make_pair(
+                            actual_key, bool_value{true, value_content});
+                    }
+                    if (value_content.iequal(FALSE_FRAG)) {
+                        return std::make_pair(
+                            actual_key, bool_value{false, value_content});
+                    }
+                    return std::make_pair(actual_key,
+                                         unquoted_value{value_content});
+                }
+            }
+        }
+    }
+
     auto [before, after] = remaining.split_when(string_fragment::tag1{'='});
     if (before.empty()) {
         return error{remaining.sf_begin, "expecting key followed by '='"};
