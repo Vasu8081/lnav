@@ -264,7 +264,9 @@ data_parser::pairup(data_parser::schema_id_t* schema,
                                  std::prev(mixed_tail.end()),
                                  mixed_tail.end());
             }
-            if (!found && !mixed_values && !el_stack.empty()
+            if (!found && !mixed_values
+                && (!el_stack.empty()
+                    || (iter->e_token == DNT_GROUP && last_is_key))
                 && !key_comps.empty())
             {
                 element_list_t::iterator value_iter;
