@@ -144,3 +144,4 @@ src/tailer/tailerbin.h
 src/terminfo-files.cc
 src/terminfo-files.h
 test/libtestdummy.a
+src/internals/sql-ref.rst
